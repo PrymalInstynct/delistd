@@ -14,6 +14,7 @@ import (
 	"github.com/drumandbytes/delistd/internal/config"
 	"github.com/drumandbytes/delistd/internal/email"
 	"github.com/drumandbytes/delistd/internal/history"
+	"github.com/drumandbytes/delistd/internal/schedule"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -64,6 +65,36 @@ func (s *Server) handleAPISendOne(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`<span class="text-warning">No email on file - needs manual follow-up (check for an opt-out form/portal)</span>`))
 		return
+	}
+
+	// Held for the send, so a cycle or Send all can't pick this broker too.
+	s.cycleMu.Lock()
+	release, locked, lockErr := schedule.TryLock(s.dataDir)
+	busy := lockErr != nil || !locked || s.cycleRunning || s.jobManager.GetActive(activeProfile.ID) != nil
+	s.cycleMu.Unlock()
+	if busy {
+		if locked {
+			release()
+		}
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`<span class="text-warning">A send is running right now. Try again once it finishes.</span>`))
+		return
+	}
+	defer release()
+
+	// Same rules as Send all: exclusions, regions and the resend cooldown.
+	if len(s.listBrokers(activeProfile.ID, brokerQuery{Status: "eligible", Only: []string{br.ID}})) == 0 {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`<span class="text-warning">Not sent: excluded, outside your regions, or already emailed in the last 25 days.</span>`))
+		return
+	}
+	if s.historyStore != nil {
+		limit := effectiveDailyLimit(cfg)
+		if n, err := s.historyStore.CountSentSince(activeProfile.ID, time.Now().Add(-24*time.Hour)); err == nil && n >= limit {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = fmt.Fprintf(w, `<span class="text-warning">Daily limit of %d emails reached. Try again later.</span>`, limit)
+			return
+		}
 	}
 
 	sender := email.NewSMTPSender(emailCfg.SMTP, emailCfg.From)
@@ -237,12 +268,11 @@ func (s *Server) processSendJob(job *Job, toSend []BrokerWithStatus, sender *ema
 	// user switches the web UI's active profile mid-send.
 	activeProfile, err := cfg.GetProfile(job.ProfileID)
 	if err != nil {
-		// job.ProfileID no longer exists in config (e.g. edited out between
-		// job creation and now) - fall back to whatever GetProfile("")
-		// resolves to rather than crash the whole job.
-		if profiles := cfg.GetProfiles(); len(profiles) > 0 {
-			activeProfile = profiles[0]
-		}
+		// The profile was removed after the job was created. Sending as
+		// another profile would mail brokers in someone else's name.
+		job.StopWithError("profile", fmt.Sprintf("Stopped: profile %q no longer exists. Nothing was sent.", job.ProfileID))
+		log.Printf("Job stopped: profile %q no longer exists", job.ProfileID)
+		return
 	}
 
 	// Respect the same daily_send_limit the CLI `send` command uses, so the
