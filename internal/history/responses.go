@@ -104,10 +104,16 @@ func (s *Store) GetBrokerResponseByID(id int64, profileID string) (*BrokerRespon
 		`SELECT `+brokerResponseCols+` FROM broker_responses WHERE id = ? AND profile_id = ?`, id, normalizeProfileID(profileID))
 }
 
-func (s *Store) FindBrokerResponseBySubject(profileID, brokerID, subject string) (*BrokerResponse, error) {
+// FindBrokerResponseBySubject returns the stored copy of one reply, matched the
+// way AddBrokerResponseIfNew dedupes: subject plus received time, since
+// brokers reuse subjects like "Re: your request" across distinct replies.
+// A row stored without a received time (older versions) still matches on
+// subject, after any exact match, so a rescan doesn't store it twice.
+func (s *Store) FindBrokerResponseBySubject(profileID, brokerID, subject string, receivedAt time.Time) (*BrokerResponse, error) {
 	return s.oneBrokerResponse("find broker response",
-		`SELECT `+brokerResponseCols+` FROM broker_responses WHERE profile_id = ? AND broker_id = ? AND email_subject = ? LIMIT 1`,
-		normalizeProfileID(profileID), brokerID, subject)
+		`SELECT `+brokerResponseCols+` FROM broker_responses WHERE profile_id = ? AND broker_id = ? AND email_subject = ?
+			AND (received_at = ? OR received_at IS NULL) ORDER BY received_at IS NULL LIMIT 1`,
+		normalizeProfileID(profileID), brokerID, subject, receivedAt)
 }
 
 // UpdateBrokerResponseClassification changes a reply's verdict. A reply that
